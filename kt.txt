@@ -1,0 +1,188 @@
+package com.example.et
+
+import android.hardware.*
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import org.tensorflow.lite.Interpreter
+import java.nio.MappedByteBuffer
+import java.nio.channels.FileChannel
+import android.content.res.AssetFileDescriptor
+import kotlin.math.sqrt
+
+class MainActivity : ComponentActivity(), SensorEventListener {
+
+    private lateinit var sensorManager: SensorManager
+    private var accelerometer: Sensor? = null
+    private var gyroscope: Sensor? = null
+    private lateinit var tflite: Interpreter
+
+    // ===== MODEL CONFIG =====
+    private val windowSize = 100
+    private val step = 10
+
+    // ===== Circular buffers =====
+    private val axBuffer = FloatArray(windowSize)
+    private val ayBuffer = FloatArray(windowSize)
+    private val azBuffer = FloatArray(windowSize)
+    private val gxBuffer = FloatArray(windowSize)
+    private val gyBuffer = FloatArray(windowSize)
+    private val gzBuffer = FloatArray(windowSize)
+    private var bufferIndex = 0
+    private var bufferFilled = false
+
+    // ===== LABELS =====
+    private val labels = listOf("Sit", "Downstairs", "Upstairs", "Walk")
+
+    // ===== SCALER =====
+    private val mean = floatArrayOf(
+        -1.5029223f, 0.17474046f, 8.689125f, 0.00004632965f,
+        -0.013783318f, 5.5980205E-4f, 10.048892f, 0.6570287f
+    )
+    private val std = floatArrayOf(
+        4.495988f, 1.6402137f, 2.5825908f, 0.45576996f,
+        0.501699f, 0.59691596f, 2.526648f, 0.6198713f
+    )
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        tflite = Interpreter(loadModelFile())
+
+        sensorManager = getSystemService(SENSOR_SERVICE) as SensorManager
+        accelerometer = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+        gyroscope = sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
+
+        setContent {
+            var activityText by remember { mutableStateOf("Collecting...") }
+            val probs = remember { mutableStateListOf(0f, 0f, 0f, 0f) }
+
+            // ===== MAIN LOOP =====
+            LaunchedEffect(Unit) {
+                while (true) {
+                    if (bufferFilled) {
+
+                        val input = Array(1) { Array(windowSize) { FloatArray(8) } }
+
+                        for (i in 0 until windowSize) {
+                            val idx = (bufferIndex + i) % windowSize
+
+                            val ax = axBuffer[idx]
+                            val ay = ayBuffer[idx]
+                            val az = azBuffer[idx]
+
+                            val gx = gxBuffer[idx]
+                            val gy = gyBuffer[idx]
+                            val gz = gzBuffer[idx]
+
+                            val accMag = sqrt(ax * ax + ay * ay + az * az)
+                            val gyroMag = sqrt(gx * gx + gy * gy + gz * gz)
+
+                            val raw = floatArrayOf(ax, ay, az, gx, gy, gz, accMag, gyroMag)
+
+                            for (j in 0 until 8) {
+                                input[0][i][j] = (raw[j] - mean[j]) / std[j]
+                            }
+                        }
+
+                        val output = Array(1) { FloatArray(labels.size) }
+
+                        withContext(Dispatchers.Default) {
+                            tflite.run(input, output)
+                        }
+
+                        probs.clear()
+                        probs.addAll(output[0].toList())
+
+                        val maxIndex = output[0].indices.maxByOrNull { output[0][it] } ?: 0
+                        activityText = labels[maxIndex]
+                    }
+
+                    delay(50) // run roughly every 50ms
+                }
+            }
+
+            // ===== UI =====
+            Surface(modifier = Modifier.fillMaxSize(), color = Color(0xFF121212)) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(rememberScrollState())
+                        .padding(24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+
+                    Text("Current Activity", fontSize = 18.sp, color = Color.Gray)
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Text(activityText, fontSize = 32.sp, color = Color.Green, fontWeight = FontWeight.Bold)
+                    Spacer(modifier = Modifier.height(20.dp))
+
+                    labels.forEachIndexed { i, label ->
+                        val value = probs.getOrElse(i) { 0f }
+                        LinearProgressIndicator(progress = value, modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 4.dp))
+                        Text(label, color = Color.White)
+                    }
+                }
+            }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        accelerometer?.let { sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME) }
+        gyroscope?.let { sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME) }
+    }
+
+    override fun onPause() {
+        super.onPause()
+        sensorManager.unregisterListener(this)
+    }
+
+    override fun onSensorChanged(event: SensorEvent?) {
+        event?.let {
+            when (it.sensor.type) {
+                Sensor.TYPE_ACCELEROMETER -> {
+                    axBuffer[bufferIndex] = it.values[0]
+                    ayBuffer[bufferIndex] = it.values[1]
+                    azBuffer[bufferIndex] = it.values[2]
+                }
+                Sensor.TYPE_GYROSCOPE -> {
+                    gxBuffer[bufferIndex] = it.values[0]
+                    gyBuffer[bufferIndex] = it.values[1]
+                    gzBuffer[bufferIndex] = it.values[2]
+                }
+            }
+            bufferIndex = (bufferIndex + 1) % windowSize
+            if (bufferIndex == 0) bufferFilled = true
+        }
+    }
+
+    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+
+    private fun loadModelFile(): MappedByteBuffer {
+        val fileDescriptor: AssetFileDescriptor = assets.openFd("cnn_model.tflite")
+        val inputStream = fileDescriptor.createInputStream()
+        val fileChannel = inputStream.channel
+        return fileChannel.map(
+            FileChannel.MapMode.READ_ONLY,
+            fileDescriptor.startOffset,
+            fileDescriptor.declaredLength
+        )
+    }
+}
