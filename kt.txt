@@ -33,26 +33,31 @@ class MainActivity : ComponentActivity(), SensorEventListener {
 
     // ===== MODEL CONFIG =====
     private val windowSize = 100
-    private val step = 10
 
-    // ===== Circular buffers =====
+    // ===== Buffers =====
     private val axBuffer = FloatArray(windowSize)
     private val ayBuffer = FloatArray(windowSize)
     private val azBuffer = FloatArray(windowSize)
     private val gxBuffer = FloatArray(windowSize)
     private val gyBuffer = FloatArray(windowSize)
     private val gzBuffer = FloatArray(windowSize)
+
     private var bufferIndex = 0
     private var bufferFilled = false
 
     // ===== LABELS =====
     private val labels = listOf("Sit", "Downstairs", "Upstairs", "Walk")
 
-    // ===== SCALER =====
+    // ===== SMOOTHING =====
+    private val smoothingWindow = 3
+    private val predictionHistory = ArrayDeque<FloatArray>()
+
+    // ===== NORMALIZATION =====
     private val mean = floatArrayOf(
         -1.5029223f, 0.17474046f, 8.689125f, 0.00004632965f,
         -0.013783318f, 5.5980205E-4f, 10.048892f, 0.6570287f
     )
+
     private val std = floatArrayOf(
         4.495988f, 1.6402137f, 2.5825908f, 0.45576996f,
         0.501699f, 0.59691596f, 2.526648f, 0.6198713f
@@ -68,12 +73,14 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         gyroscope = sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
 
         setContent {
-            var activityText by remember { mutableStateOf("Collecting...") }
+
+            var activityText by remember { mutableStateOf("Detecting...") }
             val probs = remember { mutableStateListOf(0f, 0f, 0f, 0f) }
 
             // ===== MAIN LOOP =====
             LaunchedEffect(Unit) {
                 while (true) {
+
                     if (bufferFilled) {
 
                         val input = Array(1) { Array(windowSize) { FloatArray(8) } }
@@ -105,19 +112,45 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                             tflite.run(input, output)
                         }
 
-                        probs.clear()
-                        probs.addAll(output[0].toList())
+                        // ===== SMOOTHING =====
+                        predictionHistory.addLast(output[0].copyOf())
+                        if (predictionHistory.size > smoothingWindow) {
+                            predictionHistory.removeFirst()
+                        }
 
-                        val maxIndex = output[0].indices.maxByOrNull { output[0][it] } ?: 0
-                        activityText = labels[maxIndex]
+                        val smoothed = FloatArray(labels.size)
+
+                        for (pred in predictionHistory) {
+                            for (j in pred.indices) {
+                                smoothed[j] += pred[j]
+                            }
+                        }
+
+                        for (j in smoothed.indices) {
+                            smoothed[j] /= predictionHistory.size
+                        }
+
+                        probs.clear()
+                        probs.addAll(smoothed.toList())
+
+                        val maxIndex = smoothed.indices.maxByOrNull { smoothed[it] } ?: 0
+                        val confidence = smoothed[maxIndex]
+
+                        // ===== CONFIDENCE FILTER =====
+                        if (confidence > 0.45f) {
+                            activityText = labels[maxIndex]
+                        }
                     }
 
-                    delay(50) // run roughly every 50ms
+                    delay(50)
                 }
             }
 
-            // ===== UI =====
-            Surface(modifier = Modifier.fillMaxSize(), color = Color(0xFF121212)) {
+            // ===== SIMPLE UI =====
+            Surface(
+                modifier = Modifier.fillMaxSize(),
+                color = Color(0xFF121212)
+            ) {
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
@@ -126,17 +159,38 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
 
-                    Text("Current Activity", fontSize = 18.sp, color = Color.Gray)
+                    Text(
+                        "Current Activity",
+                        fontSize = 18.sp,
+                        color = Color.Gray
+                    )
+
                     Spacer(modifier = Modifier.height(10.dp))
-                    Text(activityText, fontSize = 32.sp, color = Color.Green, fontWeight = FontWeight.Bold)
+
+                    Text(
+                        activityText,
+                        fontSize = 32.sp,
+                        color = Color.Green,
+                        fontWeight = FontWeight.Bold
+                    )
+
                     Spacer(modifier = Modifier.height(20.dp))
 
                     labels.forEachIndexed { i, label ->
+
                         val value = probs.getOrElse(i) { 0f }
-                        LinearProgressIndicator(progress = value, modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 4.dp))
-                        Text(label, color = Color.White)
+
+                        LinearProgressIndicator(
+                            progress = value,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 6.dp)
+                        )
+
+                        Text(
+                            label,
+                            color = Color.White
+                        )
                     }
                 }
             }
@@ -145,8 +199,12 @@ class MainActivity : ComponentActivity(), SensorEventListener {
 
     override fun onResume() {
         super.onResume()
-        accelerometer?.let { sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME) }
-        gyroscope?.let { sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME) }
+        accelerometer?.let {
+            sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME)
+        }
+        gyroscope?.let {
+            sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME)
+        }
     }
 
     override fun onPause() {
@@ -157,17 +215,20 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     override fun onSensorChanged(event: SensorEvent?) {
         event?.let {
             when (it.sensor.type) {
+
                 Sensor.TYPE_ACCELEROMETER -> {
                     axBuffer[bufferIndex] = it.values[0]
                     ayBuffer[bufferIndex] = it.values[1]
                     azBuffer[bufferIndex] = it.values[2]
                 }
+
                 Sensor.TYPE_GYROSCOPE -> {
                     gxBuffer[bufferIndex] = it.values[0]
                     gyBuffer[bufferIndex] = it.values[1]
                     gzBuffer[bufferIndex] = it.values[2]
                 }
             }
+
             bufferIndex = (bufferIndex + 1) % windowSize
             if (bufferIndex == 0) bufferFilled = true
         }
@@ -179,6 +240,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         val fileDescriptor: AssetFileDescriptor = assets.openFd("cnn_model.tflite")
         val inputStream = fileDescriptor.createInputStream()
         val fileChannel = inputStream.channel
+
         return fileChannel.map(
             FileChannel.MapMode.READ_ONLY,
             fileDescriptor.startOffset,
